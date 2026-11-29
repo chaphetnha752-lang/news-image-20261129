@@ -5,20 +5,26 @@ Entry for the make.fun bounty "Sum up 29 November's world news in one image"
 (https://make.fun/bounty/news-image-20261129).
 
 Reads the day's news from news.json (bundled in this repo, no network),
-draws a 1024x1024 infographic with Pillow and writes it to
-/output/entry.png (or $OUTPUT_PATH, falling back to ./output/entry.png
+draws a 1024x1024 infographic and writes it to /output/entry.png
+(or $OUTPUT_PATH / $MAKEFUN_OUTPUT_DIR, falling back to ./output/entry.png
 when /output is not writable).
 
-Deterministic: fixed data, fixed fonts, fixed layout, no randomness,
+Standard library only: no Pillow, no network, no fonts on disk. The text
+font is a bitmap table embedded below (rendered from DejaVu Sans Bold),
+and the PNG is encoded by hand with zlib, so the program runs in a bare
+python:3.13 image.
+
+Deterministic: fixed data, fixed font, fixed layout, no randomness,
 no clock, no network. Running it twice produces byte-identical output.
 """
 
 import json
+import math
 import os
+import struct
 import sys
+import zlib
 from pathlib import Path
-
-from PIL import Image, ImageDraw, ImageFont
 
 # ---------------------------------------------------------------- constants
 
@@ -37,34 +43,176 @@ FOOTER_H = 46
 ITEM_TOP = HEADER_H + 14
 ITEM_AREA_H = HEIGHT - FOOTER_H - ITEM_TOP
 
-FONT_CANDIDATES = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-]
-
-
-def load_font(bold: bool, size: int) -> ImageFont.FreeTypeFont:
-    """Load DejaVu Sans (bold or regular) at a fixed size."""
-    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
-    for path in (
-        f"/usr/share/fonts/truetype/dejavu/{name}",
-        f"/usr/share/fonts/{name}",
-        name,
-    ):
-        try:
-            return ImageFont.truetype(path, size)
-        except (OSError, IOError):
-            continue
-    return ImageFont.load_default(size=size)
-
 
 def hex_to_rgb(value: str) -> tuple:
     value = value.lstrip("#")
     return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4))
 
 
-def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int):
+# ------------------------------------------------------------------- canvas
+
+class Canvas:
+    """An RGB pixel buffer with simple filled-shape drawing."""
+
+    def __init__(self, width, height, bg):
+        self.width = width
+        self.height = height
+        self.px = bytearray(bytes(bg) * (width * height))
+
+    def set_pixel(self, x, y, color):
+        if 0 <= x < self.width and 0 <= y < self.height:
+            i = (y * self.width + x) * 3
+            self.px[i] = color[0]
+            self.px[i + 1] = color[1]
+            self.px[i + 2] = color[2]
+
+    def fill_rect(self, x0, y0, x1, y1, color):
+        """Fill the half-open rectangle [x0, x1) x [y0, y1), clipped."""
+        x0 = max(0, x0)
+        y0 = max(0, y0)
+        x1 = min(self.width, x1)
+        y1 = min(self.height, y1)
+        if x0 >= x1 or y0 >= y1:
+            return
+        row = bytes(color) * (x1 - x0)
+        stride = self.width * 3
+        for y in range(y0, y1):
+            i = y * stride + x0 * 3
+            self.px[i : i + len(row)] = row
+
+    def fill_circle(self, cx, cy, r, color):
+        """Fill a disc of radius r centred on (cx, cy), clipped."""
+        for dy in range(-r, r + 1):
+            dx = math.isqrt(r * r - dy * dy)
+            self.fill_rect(cx - dx, cy + dy, cx + dx + 1, cy + dy + 1, color)
+
+    def rounded_rect(self, x0, y0, x1, y1, radius, color):
+        """Fill a rectangle with rounded corners."""
+        self.fill_rect(x0 + radius, y0, x1 - radius, y1, color)
+        self.fill_rect(x0, y0 + radius, x1, y1 - radius, color)
+        for cx, cy in (
+            (x0 + radius, y0 + radius),
+            (x1 - radius - 1, y0 + radius),
+            (x0 + radius, y1 - radius - 1),
+            (x1 - radius - 1, y1 - radius - 1),
+        ):
+            self.fill_circle(cx, cy, radius, color)
+
+
+# ---------------------------------------------------------------- PNG encode
+
+def _png_chunk(chunk_type, data):
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def encode_png(canvas):
+    """Encode the canvas as a deterministic PNG (RGB, 8 bit, no ancillary chunks)."""
+    w, h = canvas.width, canvas.height
+    stride = w * 3
+    raw = bytearray((stride + 1) * h)
+    for y in range(h):
+        raw[y * (stride + 1)] = 0  # filter: none
+        raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)] = canvas.px[
+            y * stride : (y + 1) * stride
+        ]
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+# ------------------------------------------------------------------- font
+# Bitmap font: DejaVu Sans Bold rendered at 12px, 15 rows tall, variable
+# width per glyph. FONT_WIDTHS[code - 32] is the glyph's ink width in
+# pixels; FONT_DATA holds, per glyph, 15 rows of 2 bytes (16 bits, MSB =
+# leftmost pixel). Generated by hidden_files/genfont.py (Pillow used only
+# as a build-time tool); this program itself needs no font files.
+
+FONT_H = 15
+FONT_WIDTHS = bytes.fromhex(
+    "04020408060c08020303060802030204070706060706070607070202080808050a0907070806060808020308060a0809070908070808090d0808070404030606020607050707050707020307020b0707070705060507070a06070505010507"
+)
+FONT_DATA = bytes.fromhex(
+    "00000000000000000000000000000000000000000000000000000000000000000000c000c000c000c000c000c0000000c000c000000000000000000000000000d000d000d00000000000000000000000000000000000000000000000000012001600ff0024002400ff0068004800480000000000000000000000000010007c00d000f000fc007c001c001400f80010001000000000000000000070805900c9005a0076e005a0093009a010e00000000000000000000000003c00600060007000f900df00cf00ce007f00000000000000000000000000c000c000c00000000000000000000000000000000000000000000000200060006000c000c000c000c000c0006000600020000000000000000000c000400060006000600060006000600060004000c000000000000000000000001000d40078007800d400100000000000000000000000000000000000000000000000180018001800ff001800180018000000000000000000000000000000000000000000000000000000c000c000c0008000000000000000000000000000000000000000e000e000000000000000000000000000000000000000000000000000000000000000c000c00000000000000000000000000010001000300020002000600040004000c0008000000000000000000000007800cc00cc00ce00c600ce00cc00cc007800000000000000000000000000f8003800380038003800380038003800fe0000000000000000000000000078008c000c000c001c0038007000e000fc0000000000000000000000000078008c000c000c0078000c000c008c0078000000000000000000000000001c003c007c005c00dc009c00fe001c001c00000000000000000000000000fc00c000c000f8000c000c000c000c00f8000000000000000000000000003c006000c000f800ec00ce00ce00ec007800000000000000000000000000fc000c001c001800180038003000700060000000000000000000000000007800cc00cc00cc007800cc00ce00cc0078000000000000000000000000007800cc00cc00cc00ce007c000c000c00f80000000000000000000000000000000000c000c000000000000000c000c00000000000000000000000000000000000c000c000000000000000c000c000c000800000000000000000000000000003000e007800e00078000e0003000000000000000000000000000000000000000000ff000000ff000000000000000000000000000000000000000000c00070001e0007001e007000c000000000000000000000000000f000180018003000700060000000600060000000000000000000000000001e00618040c09e409240924093c09f80400061001e0000000000000000001c001e003e003600370073007f006180c180000000000000000000000000fc00ce00c600ce00fc00c600c600c600fc000000000000000000000000003e006200c000c000c000c000c00062003e00000000000000000000000000fc00c600c300c300c300c300c300c600fc00000000000000000000000000fc00c000c000c000fc00c000c000c000fc00000000000000000000000000fc00c000c000c000fc00c000c000c000c0000000000000000000000000003e006100c000c000cf00c300c30063003f00000000000000000000000000c300c300c300c300ff00c300c300c300c300000000000000000000000000c000c000c000c000c000c000c000c000c0000000000000000000000000006000600060006000600060006000600060006000c0000000000000000000c700ce00dc00f800f000f800dc00ce00c700000000000000000000000000c000c000c000c000c000c000c000c000fc00000000000000000000000000e1c0f3c0f3c0d6c0dec0ccc0ccc0c0c0c0c0000000000000000000000000e300e300f300f300db00cf00cf00c700c7000000000000000000000000003c006700c300c300c380c300c30067003c00000000000000000000000000fc00c600c600c600c600fc00c000c000c0000000000000000000000000003c006700c300c300c380c300c30067003e00060007000000000000000000fc00ce00c600ce00fc00cc00c600c600c7000000000000000000000000007c00c400c000f0007c003e000e008c00f800000000000000000000000000ff0018001800180018001800180018001800000000000000000000000000c700c700c700c700c700c700c70066003c00000000000000000000000000c180638063007300370036003e001e001c00000000000000000000000000e71867386730653075b03df03ce038e038e0000000000000000000000000c700e6006c003c0038003c006c00e600c700000000000000000000000000e300670076003e001c001800180018001800000000000000000000000000fe000e001c003c0038007000e000e000fe0000000000000000000000f000c000c000c000c000c000c000c000c000c000f000000000000000000000008000c000400040006000200020003000100010000000000000000000e000600060006000600060006000600060006000e0000000000000000000000030007800840000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000fc0000000000c00040000000000000000000000000000000000000000000000000000000000000000000f8000c000c00fc00cc00cc00fc0000000000000000000000c000c000c000fc00ee00c600c600c600ee00fc00000000000000000000000000000000007800c000c000c000c000c0007800000000000000000000000e000e000e007e00ce00ce00ce00ce00ce007e00000000000000000000000000000000007800cc00cc00fe00c000c400780000000000000000000000380070006000f800600060006000600060006000000000000000000000000000000000007e00ce00ce00ce00ce00ce007e000c008c00780000000000c000c000c000fc00ec00ce00c600c600c600c60000000000000000000000c000c0000000c000c000c000c000c000c000c00000000000000000000000600060000000600060006000600060006000600060006000c00000000000c000c000c000cc00d800f000f000f800dc00ce0000000000000000000000c000c000c000c000c000c000c000c000c000c00000000000000000000000000000000000ffc0eec0cce0cce0cce0cce0cce000000000000000000000000000000000fc00ec00ce00c600c600c600c600000000000000000000000000000000007800cc00ce00c600ce00cc00780000000000000000000000000000000000fc00ee00c600c600c600ee00fc00c000c000c000000000000000000000007e00ce00ce00ce00ce00ce007e000e000e000e0000000000000000000000f800e000c000c000c000c000c000000000000000000000000000000000007000c800c000f8001c009800780000000000000000000000000000006000f80060006000600060006000380000000000000000000000000000000000ce00ce00ce00ce00ce00ce007e0000000000000000000000000000000000c600660066006c003c003c00180000000000000000000000000000000000ccc0dd80dd80d58077807700730000000000000000000000000000000000cc00d800780070007800dc00cc0000000000000000000000000000000000c600660066003c003c003c00180018001800700000000000000000000000f800180038007000e000c000f8000000000000000000000038007000600060006000e000600060006000700038000000000000000000000080008000800080008000800080008000800080008000800000000000e000600060006000700038007000600060006000e000000000000000000000000000000000000000e2001c000000000000000000000000000000"
+)
+
+# Characters the font does not carry, mapped to look-alikes it does.
+_CHAR_FALLBACKS = {
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2026": ".",
+    "\u00a0": " ",
+}
+
+
+def _glyph(char):
+    """Return (width, rows) for a character; rows are 15 ints of 16 bits."""
+    char = _CHAR_FALLBACKS.get(char, char)
+    code = ord(char)
+    if 32 <= code <= 126:
+        i = code - 32
+        width = FONT_WIDTHS[i]
+        base = i * FONT_H * 2
+        rows = [
+            int.from_bytes(FONT_DATA[base + y * 2 : base + y * 2 + 2], "big")
+            for y in range(FONT_H)
+        ]
+        return width, rows
+    return 0, [0] * FONT_H
+
+
+def _advance(char, scale):
+    """Horizontal advance of one character at the given scale."""
+    if char == "\u00b7":  # middle dot: drawn as a small square, not a glyph
+        return 5 * scale
+    width, _ = _glyph(char)
+    return (width + 1) * scale
+
+
+def text_width(text, scale):
+    """Pixel width of text at the given scale."""
+    return sum(_advance(ch, scale) for ch in text)
+
+
+def draw_text(canvas, x, y, text, scale, color):
+    """Draw text with its top-left corner at (x, y); returns the end x."""
+    cx = x
+    for ch in text:
+        if ch == "\u00b7":
+            # Middle dot: a small square centred on the x-height.
+            s = max(1, 2 * scale)
+            canvas.fill_rect(
+                cx + scale, y + 6 * scale, cx + scale + s, y + 6 * scale + s, color
+            )
+            cx += 5 * scale
+            continue
+        width, rows = _glyph(ch)
+        for ry in range(FONT_H):
+            bits = rows[ry]
+            if not bits:
+                continue
+            for rx in range(width):
+                if bits >> (15 - rx) & 1:
+                    canvas.fill_rect(
+                        cx + rx * scale,
+                        y + ry * scale,
+                        cx + (rx + 1) * scale,
+                        y + (ry + 1) * scale,
+                        color,
+                    )
+        cx += (width + 1) * scale
+    return cx
+
+
+def wrap_text(text, scale, max_width):
     """Wrap text into at most two lines that fit max_width, by words.
 
     Lines are balanced: after a greedy wrap, words move from the end of
@@ -77,7 +225,7 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int):
     current = ""
     for word in words:
         trial = f"{current} {word}".strip()
-        if draw.textlength(trial, font=font) <= max_width:
+        if text_width(trial, scale) <= max_width:
             current = trial
         else:
             if current:
@@ -89,20 +237,20 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int):
     # into line 2 with an ellipsis so the layout never overflows.
     while len(lines) > 2:
         lines[1] = lines[1] + " " + lines.pop(2)
-    if len(lines) == 2 and draw.textlength(lines[1], font=font) > max_width:
-        while lines[1] and draw.textlength(lines[1] + "...", font=font) > max_width:
+    if len(lines) == 2 and text_width(lines[1], scale) > max_width:
+        while lines[1] and text_width(lines[1] + "...", scale) > max_width:
             lines[1] = lines[1][:-1].rstrip()
         lines[1] += "..."
     # Balance the two lines, unless line 2 was already cut with "...".
     if len(lines) == 2 and not lines[1].endswith("..."):
 
         def gap(a, b):
-            return abs(draw.textlength(a, font=font) - draw.textlength(b, font=font))
+            return abs(text_width(a, scale) - text_width(b, scale))
 
         while " " in lines[0]:
             head, _, tail = lines[0].rpartition(" ")
             moved = tail + " " + lines[1]
-            if draw.textlength(moved, font=font) > max_width:
+            if text_width(moved, scale) > max_width:
                 break
             if gap(head, moved) >= gap(lines[0], lines[1]):
                 break
@@ -110,85 +258,20 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int):
     return lines
 
 
-def draw_news_image(data: dict) -> Image.Image:
-    img = Image.new("RGB", (WIDTH, HEIGHT), BG)
-    draw = ImageDraw.Draw(img)
+# -------------------------------------------------------------- output path
 
-    title_font = load_font(bold=True, size=68)
-    date_font = load_font(bold=True, size=30)
-    sub_font = load_font(bold=False, size=24)
-    tag_font = load_font(bold=True, size=21)
-    headline_font = load_font(bold=False, size=29)
-    number_font = load_font(bold=True, size=28)
-    footer_font = load_font(bold=False, size=20)
+def output_path():
+    """Pick where the image goes.
 
-    # ---------------------------------------------------------- header band
-    draw.rectangle([0, 0, WIDTH, HEADER_H], fill=NAVY)
-    draw.rectangle([0, HEADER_H - 6, WIDTH, HEADER_H], fill=AMBER)
-    draw.text((56, 26), data["title"], font=title_font, fill=WHITE)
-    draw.text((58, 108), data["date"].upper(), font=date_font, fill=AMBER)
-    # subtitle, right-aligned on the date line
-    sub = data["subtitle"]
-    sub_w = draw.textlength(sub, font=sub_font)
-    draw.text((WIDTH - 56 - sub_w, 112), sub, font=sub_font, fill=(203, 213, 225))
-
-    # ---------------------------------------------------------- news items
-    items = data["items"]
-    row_h = ITEM_AREA_H // len(items)
-    text_x = 152
-    text_w = WIDTH - 56 - text_x
-    for i, item in enumerate(items):
-        top = ITEM_TOP + i * row_h
-        if i:
-            draw.line([56, top, WIDTH - 56, top], fill=DIVIDER, width=2)
-
-        # numbered circle
-        cx, cy, r = 84, top + row_h // 2, 30
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=NAVY)
-        num = str(i + 1)
-        nw = draw.textlength(num, font=number_font)
-        nh = number_font.getbbox(num)[3]
-        draw.text((cx - nw / 2, cy - nh / 2 - 2), num, font=number_font, fill=WHITE)
-
-        # tag chip: light tint of the tag color behind the tag text
-        tag_color = hex_to_rgb(item["color"])
-        tag_y = top + 18
-        tag_w = draw.textlength(item["tag"], font=tag_font)
-        tint = tuple(int(0.12 * c + 0.88 * 255) for c in tag_color)
-        draw.rounded_rectangle(
-            [text_x - 10, tag_y - 3, text_x + tag_w + 10, tag_y + 26],
-            radius=8,
-            fill=tint,
-        )
-        draw.text((text_x, tag_y), item["tag"], font=tag_font, fill=tag_color)
-        lines = wrap_text(draw, item["headline"], headline_font, text_w)
-        line_h = 38
-        for j, line in enumerate(lines):
-            draw.text(
-                (text_x, tag_y + 30 + j * line_h),
-                line,
-                font=headline_font,
-                fill=INK,
-            )
-
-    # ---------------------------------------------------------- footer
-    footer = data["footer"]
-    fw = draw.textlength(footer, font=footer_font)
-    draw.text(
-        ((WIDTH - fw) / 2, HEIGHT - FOOTER_H + 10),
-        footer,
-        font=footer_font,
-        fill=MUTED,
-    )
-
-    return img
-
-
-def output_path() -> Path:
-    """Bounty path first, then a local fallback if /output is not writable."""
+    $OUTPUT_PATH first, then $MAKEFUN_OUTPUT_DIR/entry.png (the grader sets
+    this to /output), then /output/entry.png, then ./output/entry.png next
+    to this file when /output is not writable.
+    """
     candidates = []
     if os.environ.get("OUTPUT_PATH"):
         candidates.append(Path(os.environ["OUTPUT_PATH"]))
+    if os.environ.get("MAKEFUN_OUTPUT_DIR"):
+        candidates.append(Path(os.environ["MAKEFUN_OUTPUT_DIR"]) / "entry.png")
     candidates.append(Path("/output/entry.png"))
     candidates.append(Path(__file__).resolve().parent / "output" / "entry.png")
     for path in candidates:
@@ -203,16 +286,73 @@ def output_path() -> Path:
     return candidates[-1]
 
 
+def write_png(canvas, out):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(encode_png(canvas))
+    print(f"Wrote {out} ({canvas.width}x{canvas.height}, {out.stat().st_size} bytes)")
+
+
+# --------------------------------------------------------------------- main
+
+def draw_news_image(data: dict) -> Canvas:
+    canvas = Canvas(WIDTH, HEIGHT, BG)
+
+    # ---------------------------------------------------------- header band
+    canvas.fill_rect(0, 0, WIDTH, HEADER_H, NAVY)
+    canvas.fill_rect(0, HEADER_H - 6, WIDTH, HEADER_H, AMBER)
+    draw_text(canvas, 56, 26, data["title"], 5, WHITE)
+    draw_text(canvas, 58, 108, data["date"].upper(), 2, AMBER)
+    # subtitle, right-aligned on the date line
+    sub = data["subtitle"]
+    draw_text(canvas, WIDTH - 56 - text_width(sub, 2), 112, sub, 2, (203, 213, 225))
+
+    # ---------------------------------------------------------- news items
+    items = data["items"]
+    row_h = ITEM_AREA_H // len(items)
+    text_x = 152
+    text_w = WIDTH - 56 - text_x
+    for i, item in enumerate(items):
+        top = ITEM_TOP + i * row_h
+        if i:
+            canvas.fill_rect(56, top, WIDTH - 56, top + 2, DIVIDER)
+
+        # numbered circle
+        cx, cy, r = 84, top + row_h // 2, 30
+        canvas.fill_circle(cx, cy, r, NAVY)
+        num = str(i + 1)
+        nw = text_width(num, 2)
+        draw_text(canvas, cx - nw // 2, cy - FONT_H, num, 2, WHITE)
+
+        # tag chip: light tint of the tag color behind the tag text
+        tag_color = hex_to_rgb(item["color"])
+        tag_y = top + 18
+        tag_w = text_width(item["tag"], 2)
+        tint = tuple(int(0.12 * c + 0.88 * 255) for c in tag_color)
+        canvas.rounded_rect(
+            text_x - 10, tag_y - 4, text_x + tag_w + 10, tag_y + 34, 8, tint
+        )
+        draw_text(canvas, text_x, tag_y, item["tag"], 2, tag_color)
+        lines = wrap_text(item["headline"], 2, text_w)
+        line_h = 38
+        for j, line in enumerate(lines):
+            draw_text(canvas, text_x, tag_y + 32 + j * line_h, line, 2, INK)
+
+    # ---------------------------------------------------------- footer
+    footer = data["footer"]
+    fw = text_width(footer, 1)
+    draw_text(canvas, (WIDTH - fw) // 2, HEIGHT - FOOTER_H + 10, footer, 1, MUTED)
+
+    return canvas
+
+
 def main() -> int:
     here = Path(__file__).resolve().parent
     with open(here / "news.json", encoding="utf-8") as fh:
         data = json.load(fh)
 
-    img = draw_news_image(data)
+    canvas = draw_news_image(data)
     out = output_path()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out, format="PNG")
-    print(f"Wrote {out} ({img.width}x{img.height}, {out.stat().st_size} bytes)")
+    write_png(canvas, out)
     return 0
 
 
