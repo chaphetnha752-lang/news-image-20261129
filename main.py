@@ -65,7 +65,13 @@ def hex_to_rgb(value: str) -> tuple:
 
 
 def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int):
-    """Wrap text into at most two lines that fit max_width, by words."""
+    """Wrap text into at most two lines that fit max_width, by words.
+
+    Lines are balanced: after a greedy wrap, words move from the end of
+    line 1 to the start of line 2 while both lines still fit and the two
+    lines get closer in length, so a single short word never dangles
+    alone on line 2.
+    """
     words = text.split()
     lines = []
     current = ""
@@ -87,6 +93,20 @@ def wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int):
         while lines[1] and draw.textlength(lines[1] + "...", font=font) > max_width:
             lines[1] = lines[1][:-1].rstrip()
         lines[1] += "..."
+    # Balance the two lines, unless line 2 was already cut with "...".
+    if len(lines) == 2 and not lines[1].endswith("..."):
+
+        def gap(a, b):
+            return abs(draw.textlength(a, font=font) - draw.textlength(b, font=font))
+
+        while " " in lines[0]:
+            head, _, tail = lines[0].rpartition(" ")
+            moved = tail + " " + lines[1]
+            if draw.textlength(moved, font=font) > max_width:
+                break
+            if gap(head, moved) >= gap(lines[0], lines[1]):
+                break
+            lines[0], lines[1] = head, moved
     return lines
 
 
@@ -130,9 +150,16 @@ def draw_news_image(data: dict) -> Image.Image:
         nh = number_font.getbbox(num)[3]
         draw.text((cx - nw / 2, cy - nh / 2 - 2), num, font=number_font, fill=WHITE)
 
-        # tag chip text + headline
+        # tag chip: light tint of the tag color behind the tag text
         tag_color = hex_to_rgb(item["color"])
         tag_y = top + 18
+        tag_w = draw.textlength(item["tag"], font=tag_font)
+        tint = tuple(int(0.12 * c + 0.88 * 255) for c in tag_color)
+        draw.rounded_rectangle(
+            [text_x - 10, tag_y - 3, text_x + tag_w + 10, tag_y + 26],
+            radius=8,
+            fill=tint,
+        )
         draw.text((text_x, tag_y), item["tag"], font=tag_font, fill=tag_color)
         lines = wrap_text(draw, item["headline"], headline_font, text_w)
         line_h = 38
